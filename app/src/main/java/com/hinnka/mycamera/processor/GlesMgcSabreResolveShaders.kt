@@ -258,6 +258,11 @@ internal object GlesMgcSabreResolveShaders {
             ivec2 rawPixel = min(pixel + uRedSite, uImageSize - ivec2(1));
             vec2 refRawUv = (vec2(rawPixel) + 0.5) * invSize;
             float weight = clamp(textureLod(uUltrashortWeight, refRawUv, 0.0).r, 0.0, 1.0);
+            vec3 reference = vec3(imageLoad(uReferenceRgb, pixel).rgb);
+            if (weight <= 0.0001) {
+                imageStore(uOutput, pixel, uvec4(uvec3(roundEven(reference)), 65535u));
+                return;
+            }
             vec2 flowUv = refRawUv * uFlowScaleOffset.xy + uFlowScaleOffset.zw;
             vec2 flow = textureLod(uFlow, flowUv, 0.0).xy;
             vec2 halfTexel = 0.5 * invSize;
@@ -266,8 +271,42 @@ internal object GlesMgcSabreResolveShaders {
                 halfTexel,
                 vec2(1.0) - halfTexel
             );
-            vec3 reference = vec3(imageLoad(uReferenceRgb, pixel).rgb);
-            vec3 ultrashort = textureLod(uUltrashortRgb, shortUv, 0.0).rgb * 65535.0;
+            // Edge-preserving 5x5 sqrt-domain (Anscombe) joint bilateral denoise strictly on
+            // the single Bento ultrashort frame to remove single-frame luma/chroma halo grain
+            // without blurring sharp highlight rims or touching the non-Bento image.
+            vec3 cSq = sqrt(clamp(textureLod(uUltrashortRgb, shortUv, 0.0).rgb, 0.0, 1.0));
+            float cY = 0.25 * cSq.r + 0.50 * cSq.g + 0.25 * cSq.b;
+            vec2 cC = vec2(cSq.r - cSq.g, cSq.b - cSq.g);
+            float sumY = 0.0;
+            float wY = 0.0;
+            vec2 sumC = vec2(0.0);
+            float wC = 0.0;
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    vec2 nUv = clamp(
+                        shortUv + vec2(float(dx), float(dy)) * invSize,
+                        halfTexel,
+                        vec2(1.0) - halfTexel
+                    );
+                    vec3 nSq = sqrt(clamp(textureLod(uUltrashortRgb, nUv, 0.0).rgb, 0.0, 1.0));
+                    float nY = 0.25 * nSq.r + 0.50 * nSq.g + 0.25 * nSq.b;
+                    vec2 nC = vec2(nSq.r - nSq.g, nSq.b - nSq.g);
+                    float dY = nY - cY;
+                    vec2 dC = nC - cC;
+                    float ws = exp(-float(dx * dx + dy * dy) * 0.1953125);
+                    float wl = ws * exp(-(dY * dY) * 283.4467);
+                    float wc = wl * exp(-dot(dC, dC) * 69.2042);
+                    sumY += wl * nY;
+                    wY += wl;
+                    sumC += wc * nC;
+                    wC += wc;
+                }
+            }
+            float outY = sumY / max(wY, 1e-6);
+            vec2 outC = sumC / max(wC, 1e-6);
+            float outG = outY - 0.25 * (outC.x + outC.y);
+            vec3 outSq = clamp(vec3(outG + outC.x, outG, outG + outC.y), 0.0, 1.0);
+            vec3 ultrashort = (outSq * outSq) * 65535.0;
             vec3 stored = mix(reference, ultrashort, weight);
             imageStore(uOutput, pixel, uvec4(uvec3(roundEven(stored)), 65535u));
         }
