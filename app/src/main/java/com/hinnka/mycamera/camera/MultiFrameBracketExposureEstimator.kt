@@ -376,17 +376,17 @@ internal object MultiFrameBracketExposureEstimator {
             }
             clippedFraction < 0.008f -> {
                 val t = ((clippedFraction - minClipTrigger) / (0.008f - minClipTrigger)).coerceIn(0f, 1f)
-                1.2f + 0.7f * t
+                2.2f + 0.7f * t
             }
             clippedFraction < 0.03f -> {
                 val t = ((clippedFraction - 0.008f) / (0.03f - 0.008f)).coerceIn(0f, 1f)
-                1.9f + 0.8f * t
+                2.9f + 0.5f * t
             }
             clippedFraction < 0.10f -> {
                 val t = ((clippedFraction - 0.03f) / (0.10f - 0.03f)).coerceIn(0f, 1f)
-                2.7f + 0.7f * t
+                3.4f + 0.4f * t
             }
-            else -> 3.4f
+            else -> 3.8f
         }
 
         // 2. 基于绝对亮度 EV100 的大光比窗景/强逆光物理缺口修正：
@@ -413,9 +413,9 @@ internal object MultiFrameBracketExposureEstimator {
         val domainBoost = if (!fromRaw && clippedFraction >= 0.008f) 0.25f else 0f
 
         val rawMagnitude = areaMagnitudeEv + daylightBoostEv + broadHighlightBoost + modeBoost + domainBoost
-        // 极暗夜景场景限制超短帧最大倍率，防止 Bento collar 区域信噪比过低
+        // Allow up to -3.5 EV short frame indoors/night so bright lamps do not clip the ultrashort RAW
         val maxAllowedMagnitude = if (baseEv100 != null && baseEv100 < 4.5f) {
-            2.5f
+            3.5f
         } else {
             MAX_DYNAMIC_SHORT_MAGNITUDE_EV
         }
