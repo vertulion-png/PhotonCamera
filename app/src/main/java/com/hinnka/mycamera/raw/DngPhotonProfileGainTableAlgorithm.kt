@@ -253,7 +253,8 @@ internal class DngPhotonProfileGainTableAlgorithm {
                 .also { googleExposure = it }
             val meteringPlan = meteringPlan(input, area, bounds)
             val cfa = input.captureCfaMeter
-            if (cfa != null) {
+            val hasBentoHeadroom = DngBaselineExposure.exactGain(input.metadata.baselineExposure) > 1.05f
+            if (cfa != null && !hasBentoHeadroom) {
                 meter.prepareCaptureCfa(cfa, input.metadata, input.hdrNetMaxRatio, meteringPlan)
             } else {
                 if (!prepareCaptureInput(input, bounds, colorMatrix)) return null
