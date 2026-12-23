@@ -703,18 +703,17 @@ internal class RawHdrNetExposureGl(
                     portraitGain = clamp(ideal.z * (longTet / max(ideal.y, 1e-6)), highlightMinTet, maximum) / current;
             #endif
                 } else if (uSourceBaselineGain > 1.05 && highlightPeak > 1.0) {
-                    // Preserve Bento ultrashort highlight headroom inside Google LTM while keeping shadows bright.
+                    // Preserve Bento ultrashort highlight headroom without darkening ML shadow exposure (longTet).
+                    // Google LTM's 20x fusion bank spans ~35x (ratio * 1.75) plus soft shadow rolloff,
+                    // so allowing up to 32x keeps full shadow brightness while protecting highlights.
                     float bentoMinTet = max(uExposure.w, current / uSourceBaselineGain);
                     float bentoShortCap = clamp(
                         current * (0.95 / highlightPeak) * compensation,
                         bentoMinTet,
                         shortTet
                     );
-                    float ratioCap = min(maxRatio, 20.0);
-                    float desiredLongCap = bentoShortCap * max(ratioCap, 1.0);
-                    float shadowFloorLong = min(longTet, max(current * 1.8, longTet * 0.55));
-                    longTet = min(longTet, max(desiredLongCap, shadowFloorLong));
-                    float minAllowedShort = longTet / max(ratioCap, 1.0);
+                    float bentoRatioCap = maxRatio <= 2.0 ? maxRatio : min(max(maxRatio * 1.6, 24.0), 32.0);
+                    float minAllowedShort = longTet / max(bentoRatioCap, 1.0);
                     shortTet = min(shortTet, max(bentoShortCap, minAllowedShort));
                     shortTet = min(shortTet, longTet);
                 }
