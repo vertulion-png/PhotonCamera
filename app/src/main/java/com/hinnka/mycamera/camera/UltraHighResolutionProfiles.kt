@@ -45,6 +45,12 @@ internal object UltraHighResolutionProfiles {
         "4" to LensRecipe(Size(8192, 6144), listOf(8, 15, 39)),
         "5" to LensRecipe(Size(8192, 6144), listOf(25, 0)),
     )
+    private val findN6Models = setOf("CPH2765")
+    private val findN6Lenses = mapOf(
+        "2" to LensRecipe(Size(8192, 6144), listOf(6, 40)),
+        "3" to LensRecipe(Size(8192, 6144), listOf(0, 5)),
+        "6" to LensRecipe(Size(8192, 6144), listOf(0, 5)),
+    )
     private val xiaomi17UltraLenses = mapOf(
         "2" to Xiaomi17UltraProfile(Size(8192, 6144), Size(4096, 3072), sensorModeRow = 0, remosaic = true, main = true),
         "3" to Xiaomi17UltraProfile(Size(8192, 6144), Size(4096, 3072), sensorModeRow = 0, remosaic = true),
@@ -67,6 +73,10 @@ internal object UltraHighResolutionProfiles {
         "com.oplus.engineercamera.agingtest.mode.select",
         Int::class.javaObjectType,
     )
+    private val sensorModeSelectByteKey = CaptureRequest.Key(
+        "com.oplus.engineercamera.agingtest.mode.select",
+        Byte::class.javaObjectType,
+    )
     private val xiaomiSensorModeKey = CaptureRequest.Key(
         "org.codeaurora.qcamera3.sensor_meta_data.current_mode",
         IntArray::class.java,
@@ -79,10 +89,16 @@ internal object UltraHighResolutionProfiles {
         return findX9UltraModels.any { it.equals(model, ignoreCase = true) }
     }
 
+    private fun isFindN6(): Boolean {
+        if (!Build.MANUFACTURER?.trim().equals("OPPO", ignoreCase = true)) return false
+        val model = Build.MODEL?.trim()
+        return findN6Models.any { it.equals(model, ignoreCase = true) }
+    }
+
     private fun isXiaomi17UltraDevice(): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && Xiaomi17UltraOpticalZoom.isDevice()
 
-    fun isSupportedDevice(): Boolean = isFindX9Ultra() || isXiaomi17UltraDevice()
+    fun isSupportedDevice(): Boolean = isFindX9Ultra() || isFindN6() || isXiaomi17UltraDevice()
 
     fun isXiaomi17UltraCamera(cameraId: String): Boolean =
         cameraId in xiaomi17UltraLenses && isXiaomi17UltraDevice()
@@ -90,10 +106,14 @@ internal object UltraHighResolutionProfiles {
     /** [cameraId] and [characteristics] must refer to the same standalone Camera2 device. */
     fun find(cameraId: String, characteristics: CameraCharacteristics): UltraHighResolutionProfile? {
         if (isXiaomi17UltraCamera(cameraId)) return xiaomi17UltraLenses[cameraId]
-        if (!isFindX9Ultra()) return null
-        val recipe = findX9UltraLenses[cameraId] ?: return null
+        val useByteModeSelect = isFindN6()
+        val recipe = when {
+            useByteModeSelect -> findN6Lenses[cameraId]
+            isFindX9Ultra() -> findX9UltraLenses[cameraId]
+            else -> null
+        } ?: return null
         return try {
-            readFindX9UltraProfile(cameraId, characteristics, recipe)
+            readFindX9UltraProfile(cameraId, characteristics, recipe, useByteModeSelect)
         } catch (error: RuntimeException) {
             PLog.w(TAG, "Unable to read ultra high resolution capability for camera $cameraId", error)
             null
@@ -107,6 +127,7 @@ internal object UltraHighResolutionProfiles {
         cameraId: String,
         characteristics: CameraCharacteristics,
         recipe: LensRecipe,
+        useByteSensorModeSelect: Boolean = false,
     ): UltraHighResolutionProfile? {
         val sessionKeys = characteristics.availableSessionKeys ?: return null
         if (sessionKeys.none { it.name == sdkCameraPackageKey.name } ||
@@ -139,7 +160,11 @@ internal object UltraHighResolutionProfiles {
             ?: previewSizes.maxByOrNull { it.width.toLong() * it.height }
             ?: return null
         return FindX9UltraProfile(
-            recipe.captureSize, previewSize, rows, RawCfaCorrection.quadBayerModeForSensor(characteristics),
+            recipe.captureSize,
+            previewSize,
+            rows,
+            RawCfaCorrection.quadBayerModeForSensor(characteristics),
+            useByteSensorModeSelect,
         )
     }
 
@@ -160,6 +185,7 @@ internal object UltraHighResolutionProfiles {
         override val previewSize: Size,
         val sensorModeRows: List<Int>,
         override val cfaMode: String,
+        val useByteSensorModeSelect: Boolean = false,
     ) : UltraHighResolutionProfile {
         override val rawFormat: Int = ImageFormat.RAW10
         override val rawUsage: Long = HardwareBuffer.USAGE_CPU_READ_OFTEN
@@ -167,7 +193,9 @@ internal object UltraHighResolutionProfiles {
             for (row in sensorModeRows) {
                 add(UltraHighResolutionVariant(row))
             }
-            add(UltraHighResolutionVariant(sensorModeRows.first(), OPLUS_PHOTO_OPERATION_MODE))
+            for (row in sensorModeRows) {
+                add(UltraHighResolutionVariant(row, OPLUS_PHOTO_OPERATION_MODE))
+            }
         }
 
         override fun applySessionParameters(builder: CaptureRequest.Builder) {
@@ -177,7 +205,11 @@ internal object UltraHighResolutionProfiles {
 
         override fun applyStillParameters(builder: CaptureRequest.Builder, sensorModeRow: Int) {
             require(sensorModeRow in sensorModeRows)
-            builder.set(sensorModeSelectKey, sensorModeRow)
+            if (useByteSensorModeSelect) {
+                builder.set(sensorModeSelectByteKey, sensorModeRow.toByte())
+            } else {
+                builder.set(sensorModeSelectKey, sensorModeRow)
+            }
         }
     }
 
