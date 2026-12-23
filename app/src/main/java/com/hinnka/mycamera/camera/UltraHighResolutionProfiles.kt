@@ -47,9 +47,11 @@ internal object UltraHighResolutionProfiles {
     )
     private val findN6Models = setOf("CPH2765")
     private val findN6Lenses = mapOf(
-        "2" to LensRecipe(Size(8192, 6144), listOf(6, 40)),
-        "3" to LensRecipe(Size(8192, 6144), listOf(0, 5)),
-        "6" to LensRecipe(Size(8192, 6144), listOf(0, 5)),
+        // ID 2 (1x main): native 4x4 Quad Bayer readout (QCFARemosaicType = -1)
+        "2" to LensRecipe(Size(8192, 6144), listOf(6, 40), useQuadBayerCfa = true),
+        // ID 3 (0.7x UW) & ID 6 (3.3x tele): hardware-remosaiced 2x2 Bayer readout (QCFARemosaicType = 1)
+        "3" to LensRecipe(Size(8192, 6144), listOf(0, 5), useQuadBayerCfa = false),
+        "6" to LensRecipe(Size(8192, 6144), listOf(0, 5), useQuadBayerCfa = false),
     )
     private val xiaomi17UltraLenses = mapOf(
         "2" to Xiaomi17UltraProfile(Size(8192, 6144), Size(4096, 3072), sensorModeRow = 0, remosaic = true, main = true),
@@ -159,11 +161,16 @@ internal object UltraHighResolutionProfiles {
         }.maxByOrNull { it.width.toLong() * it.height }
             ?: previewSizes.maxByOrNull { it.width.toLong() * it.height }
             ?: return null
+        val resolvedCfaMode = if (recipe.useQuadBayerCfa) {
+            RawCfaCorrection.quadBayerModeForSensor(characteristics)
+        } else {
+            RawCfaCorrection.MODE_DEFAULT
+        }
         return FindX9UltraProfile(
             recipe.captureSize,
             previewSize,
             rows,
-            RawCfaCorrection.quadBayerModeForSensor(characteristics),
+            resolvedCfaMode,
             useByteSensorModeSelect,
         )
     }
@@ -178,7 +185,11 @@ internal object UltraHighResolutionProfiles {
         return this[start] == size.width && this[start + 1] == size.height
     }
 
-    private data class LensRecipe(val captureSize: Size, val sensorModeRows: List<Int>)
+    private data class LensRecipe(
+        val captureSize: Size,
+        val sensorModeRows: List<Int>,
+        val useQuadBayerCfa: Boolean = true,
+    )
 
     private data class FindX9UltraProfile(
         override val captureSize: Size,
