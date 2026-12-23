@@ -178,7 +178,11 @@ internal class RawHdrNetExposureGl(
         val flipRowSum = if (flipSourceRows) top + bottom - 1 else -1
         val primaryBounds = if (usePreCroppedPrimary) fullBounds else meteringPlan.meteringPixelBounds(fullBounds)
         val measureHighlight = meteringPlan.mode == MeteringMode.HIGHLIGHT_PRIORITY
-        val measureOverrangePeak = measureHighlight || sourceBaselineGain > 1.05f
+        val highlightMeasureMode = when {
+            sourceBaselineGain > 1.05f -> 2
+            measureHighlight -> 1
+            else -> 0
+        }
 
         dispatchMeter(
             profileTexture = profileTexture,
@@ -193,7 +197,7 @@ internal class RawHdrNetExposureGl(
         )
         dispatchBrightness(
             exposureCoordinate = exposureCoordinate,
-            measureHighlight = measureOverrangePeak,
+            highlightMeasureMode = highlightMeasureMode,
             targetSceneBuffer = sceneBrightness,
         )
 
@@ -218,7 +222,7 @@ internal class RawHdrNetExposureGl(
                 )
                 dispatchBrightness(
                     exposureCoordinate = exposureCoordinate,
-                    measureHighlight = false,
+                    highlightMeasureMode = 0,
                     targetSceneBuffer = faceSceneBrightness,
                 )
                 faceLongBuffer = model.runLong(meterTexture, faceSceneBrightness)
@@ -239,7 +243,7 @@ internal class RawHdrNetExposureGl(
                     )
                     dispatchBrightness(
                         exposureCoordinate = exposureCoordinate,
-                        measureHighlight = false,
+                        highlightMeasureMode = 0,
                         targetSceneBuffer = faceSceneBrightness,
                     )
                     faceLongBuffer = model.runLong(meterTexture, faceSceneBrightness)
@@ -350,7 +354,7 @@ internal class RawHdrNetExposureGl(
 
     private fun dispatchBrightness(
         exposureCoordinate: Float,
-        measureHighlight: Boolean,
+        highlightMeasureMode: Int,
         targetSceneBuffer: Int,
     ) {
         GLES31.glUseProgram(brightnessProgram)
@@ -359,7 +363,7 @@ internal class RawHdrNetExposureGl(
         GLES31.glBindTexture(GLES31.GL_TEXTURE_2D, meterTexture)
         GLES31.glUniform1i(brightnessMeterUniform, 0)
         GLES31.glUniform1f(brightnessExposureUniform, exposureCoordinate)
-        GLES31.glUniform1i(brightnessMeasureHighlightUniform, if (measureHighlight) 1 else 0)
+        GLES31.glUniform1i(brightnessMeasureHighlightUniform, highlightMeasureMode)
         GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, partialBrightness)
         GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 1, targetSceneBuffer)
         timing.compute("raw.exposure.brightness") {
@@ -592,8 +596,11 @@ internal class RawHdrNetExposureGl(
                 if (lane == 0) {
                     uint total = 0u;
                     for (int bin = 0; bin < 256; ++bin) total += bins[bin];
-                    // P99 ignores tiny specular pinpoints while catching real highlight areas.
-                    uint remaining = max(1u, (total + 99u) / 100u);
+                    // P99.9 for Bento captures catches compact bright lamps/windows (>0.1% area);
+                    // P99 is kept for ordinary non-Bento highlight-priority metering.
+                    uint remaining = uMeasureHighlight >= 2
+                        ? max(1u, (total + 999u) / 1000u)
+                        : max(1u, (total + 99u) / 100u);
                     selectedBin = -1;
                     for (int bin = 255; bin >= 0; --bin) {
                         if (bins[bin] >= remaining) {
@@ -679,10 +686,10 @@ internal class RawHdrNetExposureGl(
                 portraitGain = portraitTet / current;
             #endif
                 shortTet = min(min(shortTet, preserved), shortLimit);
-                // Highlight-priority metering caps highlight clipping while still allowing shadow lift.
+                // Highlight-priority metering caps highlight clipping while preserving strong shadow lift.
                 if (uModeAndFaceWeight.x > 0.5 && highlightPeak > 0.0) {
                     const float highlightHeadroom = 0.90;
-                    float highlightLongAllowance = max(2.0, min(maxRatio, 12.0));
+                    float highlightLongAllowance = max(2.0, min(maxRatio, 16.0));
                     float highlightMinTet = max(uExposure.w, current / max(uSourceBaselineGain, 1.1));
                     float highlightCapTet = clamp(
                         current * (highlightHeadroom / max(highlightPeak, 1e-6)) * compensation,
@@ -696,7 +703,7 @@ internal class RawHdrNetExposureGl(
                     portraitGain = clamp(ideal.z * (longTet / max(ideal.y, 1e-6)), highlightMinTet, maximum) / current;
             #endif
                 } else if (uSourceBaselineGain > 1.05 && highlightPeak > 1.0) {
-                    // Preserve Bento ultrashort highlight headroom inside Google LTM without darkening shadows.
+                    // Preserve Bento ultrashort highlight headroom inside Google LTM while keeping shadows bright.
                     float bentoMinTet = max(uExposure.w, current / uSourceBaselineGain);
                     float bentoShortCap = clamp(
                         current * (0.95 / highlightPeak) * compensation,
@@ -704,6 +711,9 @@ internal class RawHdrNetExposureGl(
                         shortTet
                     );
                     float ratioCap = min(maxRatio, 20.0);
+                    float desiredLongCap = bentoShortCap * max(ratioCap, 1.0);
+                    float shadowFloorLong = min(longTet, max(current * 1.8, longTet * 0.55));
+                    longTet = min(longTet, max(desiredLongCap, shadowFloorLong));
                     float minAllowedShort = longTet / max(ratioCap, 1.0);
                     shortTet = min(shortTet, max(bentoShortCap, minAllowedShort));
                     shortTet = min(shortTet, longTet);
