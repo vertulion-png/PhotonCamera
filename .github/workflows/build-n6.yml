@@ -14,6 +14,87 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Apply custom Find N6 app icon
+        run: |
+          if [ -f app/n6_app_icon.png ]; then
+            python3 -m pip install --quiet pillow
+            python3 - << 'PYEOF'
+          import glob, os
+          from PIL import Image, ImageDraw
+
+          src = Image.open("app/n6_app_icon.png").convert("RGBA")
+          W, H = src.size
+
+          for root in ["app/src/main/res", "app/src/default/res"]:
+              if not os.path.isdir(root):
+                  continue
+              for pat in [
+                  "mipmap*/ic_launcher*",
+                  "drawable*/ic_launcher_foreground*",
+                  "drawable*/ic_launcher_background*",
+                  "drawable*/ic_launcher_monochrome*",
+              ]:
+                  for p in glob.glob(os.path.join(root, pat)):
+                      if os.path.isfile(p):
+                          os.remove(p)
+
+          res = "app/src/main/res"
+          os.makedirs(f"{res}/drawable-nodpi", exist_ok=True)
+          os.makedirs(f"{res}/mipmap-anydpi-v26", exist_ok=True)
+
+          fg = src.resize((432, 432), Image.Resampling.LANCZOS)
+          fg.save(f"{res}/drawable-nodpi/ic_launcher_foreground.png", "PNG", optimize=True)
+
+          bg = Image.new("RGBA", (432, 432), (62, 65, 70, 255))
+          bg.save(f"{res}/drawable-nodpi/ic_launcher_background.png", "PNG", optimize=True)
+
+          adaptive_xml = '''<?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          '''
+          for fname in ["ic_launcher.xml", "ic_launcher_round.xml"]:
+              with open(f"{res}/mipmap-anydpi-v26/{fname}", "w", encoding="utf-8") as f:
+                  f.write(adaptive_xml)
+
+          margin_x = int(round(W * (1.0 - 2.0 / 3.0) / 2.0))
+          margin_y = int(round(H * (1.0 - 2.0 / 3.0) / 2.0))
+          visible = src.crop((margin_x, margin_y, W - margin_x, H - margin_y))
+
+          densities = {
+              "mdpi": 48,
+              "hdpi": 72,
+              "xhdpi": 96,
+              "xxhdpi": 144,
+              "xxxhdpi": 192,
+          }
+          for d, sz in densities.items():
+              mdir = f"{res}/mipmap-{d}"
+              os.makedirs(mdir, exist_ok=True)
+              sq = visible.resize((sz, sz), Image.Resampling.LANCZOS)
+              sq_mask = Image.new("L", (sz * 4, sz * 4), 0)
+              ImageDraw.Draw(sq_mask).rounded_rectangle(
+                  (0, 0, sz * 4 - 1, sz * 4 - 1), radius=int(sz * 4 * 0.22), fill=255
+              )
+              sq_mask = sq_mask.resize((sz, sz), Image.Resampling.LANCZOS)
+              sq_out = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+              sq_out.paste(sq, (0, 0), sq_mask)
+              sq_out.save(f"{mdir}/ic_launcher.png", "PNG", optimize=True)
+
+              rd_mask = Image.new("L", (sz * 4, sz * 4), 0)
+              ImageDraw.Draw(rd_mask).ellipse((0, 0, sz * 4 - 1, sz * 4 - 1), fill=255)
+              rd_mask = rd_mask.resize((sz, sz), Image.Resampling.LANCZOS)
+              rd_out = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+              rd_out.paste(sq, (0, 0), rd_mask)
+              rd_out.save(f"{mdir}/ic_launcher_round.png", "PNG", optimize=True)
+
+          print("Custom Find N6 icon applied successfully!")
+          PYEOF
+          else
+            echo "app/n6_app_icon.png not found, keeping default app icon."
+          fi
+
       - name: Set up Amazon Corretto 21
         uses: actions/setup-java@v5
         with:
