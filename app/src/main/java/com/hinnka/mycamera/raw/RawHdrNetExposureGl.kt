@@ -178,6 +178,7 @@ internal class RawHdrNetExposureGl(
         val flipRowSum = if (flipSourceRows) top + bottom - 1 else -1
         val primaryBounds = if (usePreCroppedPrimary) fullBounds else meteringPlan.meteringPixelBounds(fullBounds)
         val measureHighlight = meteringPlan.mode == MeteringMode.HIGHLIGHT_PRIORITY
+        val measureOverrangePeak = measureHighlight || sourceBaselineGain > 1.05f
 
         dispatchMeter(
             profileTexture = profileTexture,
@@ -192,7 +193,7 @@ internal class RawHdrNetExposureGl(
         )
         dispatchBrightness(
             exposureCoordinate = exposureCoordinate,
-            measureHighlight = measureHighlight,
+            measureHighlight = measureOverrangePeak,
             targetSceneBuffer = sceneBrightness,
         )
 
@@ -678,21 +679,34 @@ internal class RawHdrNetExposureGl(
                 portraitGain = portraitTet / current;
             #endif
                 shortTet = min(min(shortTet, preserved), shortLimit);
-                // Highlight-priority metering only caps highlight clipping without replacing ML exposure.
+                // Highlight-priority metering caps highlight clipping while still allowing shadow lift.
                 if (uModeAndFaceWeight.x > 0.5 && highlightPeak > 0.0) {
                     const float highlightHeadroom = 0.90;
-                    const float highlightLongAllowance = 2.0;
+                    float highlightLongAllowance = max(2.0, min(maxRatio, 12.0));
+                    float highlightMinTet = max(uExposure.w, current / max(uSourceBaselineGain, 1.1));
                     float highlightCapTet = clamp(
                         current * (highlightHeadroom / max(highlightPeak, 1e-6)) * compensation,
-                        minimum,
+                        highlightMinTet,
                         maximum
                     );
                     shortTet = min(shortTet, highlightCapTet);
                     longTet = min(longTet, min(shortTet * maxRatio, highlightCapTet * highlightLongAllowance));
                     shortTet = min(shortTet, longTet);
             #if HEAD_COUNT == 3
-                    portraitGain = clamp(ideal.z * (longTet / max(ideal.y, 1e-6)), minimum, maximum) / current;
+                    portraitGain = clamp(ideal.z * (longTet / max(ideal.y, 1e-6)), highlightMinTet, maximum) / current;
             #endif
+                } else if (uSourceBaselineGain > 1.05 && highlightPeak > 1.0) {
+                    // Preserve Bento ultrashort highlight headroom inside Google LTM without darkening shadows.
+                    float bentoMinTet = max(uExposure.w, current / uSourceBaselineGain);
+                    float bentoShortCap = clamp(
+                        current * (0.95 / highlightPeak) * compensation,
+                        bentoMinTet,
+                        shortTet
+                    );
+                    float ratioCap = min(maxRatio, 20.0);
+                    float minAllowedShort = longTet / max(ratioCap, 1.0);
+                    shortTet = min(shortTet, max(bentoShortCap, minAllowedShort));
+                    shortTet = min(shortTet, longTet);
                 }
                 // Keep sensor TET constraints in metering space and convert the solution back to RAW.
                 imageStore(uResult, ivec2(0), vec4(shortTet / current * uSourceBaselineGain,
