@@ -95,10 +95,13 @@ internal class RawGoogleLtmGl(private val timing: VideoRenderTiming? = null) {
             outHeader = header,
             outValues = values,
         )
-        PLog.i("RawGoogleLtmGl", "Google LTM bake size=${grid.width}x${grid.height} calculateMs=$calculateMs valid=$valid")
-        if (!valid) return null
+        if (!valid) {
+            PLog.i("RawGoogleLtmGl", "Google LTM bake size=${grid.width}x${grid.height} calculateMs=$calculateMs valid=false")
+            return null
+        }
         val shortGain = header[1]
         val ratio = header[2]
+        PLog.i("RawGoogleLtmGl", "Google LTM bake size=${grid.width}x${grid.height} calculateMs=$calculateMs valid=true shortGain=$shortGain hdrRatio=$ratio")
         val spacingH = samplingArea.extentH / grid.width
         val spacingV = samplingArea.extentV / grid.height
         val map = DngProfileGainTableMap(
