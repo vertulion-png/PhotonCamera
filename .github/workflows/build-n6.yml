@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -13,6 +13,94 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Apply Find N6 v4 code overlay
+        run: |
+          if [ -f app/n6_v4_overlay.zip ]; then
+            python3 - << 'PYEOF'
+          import zipfile, os
+          with zipfile.ZipFile("app/n6_v4_overlay.zip", "r") as zf:
+              for member in zf.namelist():
+                  if member.endswith("/"):
+                      continue
+                  os.makedirs(os.path.dirname(member), exist_ok=True)
+                  with zf.open(member) as src, open(member, "wb") as dst:
+                      dst.write(src.read())
+                  print("Patched:", member)
+          PYEOF
+          else
+            echo "app/n6_v4_overlay.zip not found, building repository sources as-is."
+          fi
+
+      - name: Configure Find N6 OTA updates and build version
+        env:
+          REPO_SLUG: ${{ github.repository }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          python3 - << 'PYEOF'
+          import glob, os, re
+
+          repo = os.environ["REPO_SLUG"]
+          owner, repo_name = repo.split("/", 1)
+          run_num = int(os.environ["RUN_NUM"])
+          ver_code = 1000 + run_num
+          ver_name = f"1.30.{run_num}"
+          ver_tag = f"v{ver_name}"
+
+          # 1. Bump versionCode & versionName in app/build.gradle(.kts)
+          for gradle_path in ["app/build.gradle.kts", "app/build.gradle"]:
+              if os.path.isfile(gradle_path):
+                  txt = open(gradle_path, "r", encoding="utf-8").read()
+                  txt2 = re.sub(r'(versionCode\s*=?\s*)\d+', rf'\g<1>{ver_code}', txt, count=1)
+                  txt2 = re.sub(r'(versionName\s*=?\s*")[^"]+(")', rf'\g<1>{ver_name}\g<2>', txt2, count=1)
+                  if txt2 != txt:
+                      open(gradle_path, "w", encoding="utf-8").write(txt2)
+                      print(f"Updated {gradle_path}: versionCode={ver_code}, versionName={ver_name}")
+                  else:
+                      print(f"WARNING: Could not match versionCode/versionName in {gradle_path}")
+                  break
+
+          # 2. Point AppUpdateManager.kt to this GitHub fork for 1-tap in-app OTA updates
+          matches = glob.glob("app/src/**/AppUpdateManager.kt", recursive=True)
+          print("Found AppUpdateManager files:", matches)
+          for path in matches:
+              txt = open(path, "r", encoding="utf-8").read()
+              new_txt = re.sub(
+                  r'https://api\.github\.com/repos/[^/"]+/[^/"]+/',
+                  f'https://api.github.com/repos/{repo}/',
+                  txt,
+              )
+              new_txt = re.sub(
+                  r'https://github\.com/[^/"]+/[^/"]+/',
+                  f'https://github.com/{repo}/',
+                  new_txt,
+              )
+              new_txt = re.sub(
+                  r'(val\s+(?:REPO_OWNER|GITHUB_OWNER|OWNER)\s*=\s*")[^"]+(")',
+                  rf'\g<1>{owner}\g<2>',
+                  new_txt,
+              )
+              new_txt = re.sub(
+                  r'(val\s+(?:REPO_NAME|GITHUB_REPO|REPO)\s*=\s*")[^"]+(")',
+                  rf'\g<1>{repo_name}\g<2>',
+                  new_txt,
+              )
+              if new_txt != txt:
+                  open(path, "w", encoding="utf-8").write(new_txt)
+                  print(f"Configured OTA repo in {path} -> {repo}")
+                  for line in new_txt.splitlines():
+                      if any(k in line for k in ["github.com", "OWNER", "REPO"]):
+                          print("  OTA line:", line.strip())
+              else:
+                  print(f"WARNING: No GitHub URL matched in {path}; printing candidate lines:")
+                  for i, line in enumerate(txt.splitlines(), 1):
+                      if any(k in line.lower() for k in ["http", "repo", "owner", "release", "url"]):
+                          print(f"  L{i}: {line.strip()}")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"VER_NAME={ver_name}\n")
+              env_file.write(f"VER_TAG={ver_tag}\n")
+          PYEOF
 
       - name: Apply custom Find N6 app icon
         run: |
@@ -107,18 +195,26 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Generate signing key
+      - name: Prepare signing key
+        env:
+          FINDN6_KEYSTORE_B64: ${{ secrets.FINDN6_KEYSTORE_B64 }}
         run: |
-          keytool -genkeypair -noprompt \
-            -keystore app/release.keystore \
-            -storetype PKCS12 \
-            -storepass photon123 \
-            -keypass photon123 \
-            -alias findn6 \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=FindN6, OU=Custom, O=Photon, L=Budapest, C=HU"
+          if [ -n "$FINDN6_KEYSTORE_B64" ]; then
+            printf '%s' "$FINDN6_KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > app/release.keystore
+            echo "Permanent Find N6 signing key loaded from GitHub Secrets."
+          else
+            echo "WARNING: FINDN6_KEYSTORE_B64 secret not set! Using temporary signing key."
+            keytool -genkeypair -noprompt \
+              -keystore app/release.keystore \
+              -storetype PKCS12 \
+              -storepass photon123 \
+              -keypass photon123 \
+              -alias findn6 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=FindN6, OU=Custom, O=Photon, L=Budapest, C=HU"
+          fi
 
       - name: Build release APK
         env:
@@ -128,7 +224,7 @@ jobs:
           ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD: photon123
         run: ./gradlew :app:assembleDefaultRelease --console=plain
 
-      - name: Save release APK
+      - name: Save release APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: PhotonCamera-FindN6-APK
@@ -136,3 +232,13 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+      - name: Publish OTA GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.VER_TAG }}
+          name: Find N6 Custom ${{ env.VER_TAG }}
+          body: Find N6 Custom build ${{ env.VER_NAME }} (OTA ready).
+          files: app/build/outputs/apk/default/release/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
