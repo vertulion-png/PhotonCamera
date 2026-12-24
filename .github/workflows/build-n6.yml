@@ -38,10 +38,9 @@ jobs:
           RUN_NUM: ${{ github.run_number }}
         run: |
           python3 - << 'PYEOF'
-          import glob, os, re
+          import os, re
 
           repo = os.environ["REPO_SLUG"]
-          owner, repo_name = repo.split("/", 1)
           run_num = int(os.environ["RUN_NUM"])
           ver_code = 1000 + run_num
           ver_name = f"1.30.{run_num}"
@@ -60,42 +59,197 @@ jobs:
                       print(f"WARNING: Could not match versionCode/versionName in {gradle_path}")
                   break
 
-          # 2. Point AppUpdateManager.kt to this GitHub fork for 1-tap in-app OTA updates
-          matches = glob.glob("app/src/**/AppUpdateManager.kt", recursive=True)
-          print("Found AppUpdateManager files:", matches)
-          for path in matches:
-              txt = open(path, "r", encoding="utf-8").read()
-              new_txt = re.sub(
-                  r'https://api\.github\.com/repos/[^/"]+/[^/"]+/',
-                  f'https://api.github.com/repos/{repo}/',
-                  txt,
-              )
-              new_txt = re.sub(
-                  r'https://github\.com/[^/"]+/[^/"]+/',
-                  f'https://github.com/{repo}/',
-                  new_txt,
-              )
-              new_txt = re.sub(
-                  r'(val\s+(?:REPO_OWNER|GITHUB_OWNER|OWNER)\s*=\s*")[^"]+(")',
-                  rf'\g<1>{owner}\g<2>',
-                  new_txt,
-              )
-              new_txt = re.sub(
-                  r'(val\s+(?:REPO_NAME|GITHUB_REPO|REPO)\s*=\s*")[^"]+(")',
-                  rf'\g<1>{repo_name}\g<2>',
-                  new_txt,
-              )
-              if new_txt != txt:
-                  open(path, "w", encoding="utf-8").write(new_txt)
-                  print(f"Configured OTA repo in {path} -> {repo}")
-                  for line in new_txt.splitlines():
-                      if any(k in line for k in ["github.com", "OWNER", "REPO"]):
-                          print("  OTA line:", line.strip())
-              else:
-                  print(f"WARNING: No GitHub URL matched in {path}; printing candidate lines:")
-                  for i, line in enumerate(txt.splitlines(), 1):
-                      if any(k in line.lower() for k in ["http", "repo", "owner", "release", "url"]):
-                          print(f"  L{i}: {line.strip()}")
+          # 2. Replace default flavor AppUpdateManager.kt with direct GitHub Releases OTA updater
+          ota_path = "app/src/default/java/com/hinnka/mycamera/update/AppUpdateManager.kt"
+          os.makedirs(os.path.dirname(ota_path), exist_ok=True)
+          ota_code = '''package com.hinnka.mycamera.update
+
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.provider.Settings
+          import androidx.core.content.FileProvider
+          import com.hinnka.mycamera.BuildConfig
+          import com.hinnka.mycamera.utils.PLog
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import kotlinx.coroutines.flow.StateFlow
+          import kotlinx.coroutines.flow.asStateFlow
+          import kotlinx.coroutines.withContext
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import org.json.JSONObject
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.io.IOException
+          import java.util.concurrent.TimeUnit
+
+          data class AppUpdateRelease(
+              val version: String,
+              val downloadUrl: String,
+              val fileName: String = "update.apk",
+          )
+
+          object AppUpdateManager {
+              private const val TAG = "AppUpdateManager"
+              private const val LATEST_RELEASE_URL = "https://api.github.com/repos/__REPO_SLUG__/releases/latest"
+
+              private val client = OkHttpClient.Builder()
+                  .connectTimeout(20, TimeUnit.SECONDS)
+                  .readTimeout(120, TimeUnit.SECONDS)
+                  .followRedirects(true)
+                  .followSslRedirects(true)
+                  .build()
+
+              private val _readyApk = MutableStateFlow<File?>(null)
+              val readyApk: StateFlow<File?> = _readyApk.asStateFlow()
+
+              fun consumeReadyApk(apkFile: File) {
+                  if (_readyApk.value == apkFile) {
+                      _readyApk.value = null
+                  }
+              }
+
+              fun startSilentUpdate(context: Context) = Unit
+
+              suspend fun checkForUpdate(
+                  currentVersion: String = BuildConfig.VERSION_NAME,
+                  flavor: String = BuildConfig.FLAVOR,
+              ): AppUpdateRelease? = withContext(Dispatchers.IO) {
+                  val request = Request.Builder()
+                      .url(LATEST_RELEASE_URL)
+                      .header("Accept", "application/vnd.github+json")
+                      .header("User-Agent", "PhotonCamera-FindN6")
+                      .get()
+                      .build()
+
+                  client.newCall(request).execute().use { response ->
+                      if (response.code == 404) {
+                          PLog.i(TAG, "No GitHub releases found yet at $LATEST_RELEASE_URL")
+                          return@withContext null
+                      }
+                      if (!response.isSuccessful) {
+                          PLog.w(TAG, "GitHub OTA check failed: code=${response.code} url=$LATEST_RELEASE_URL")
+                          throw IOException("GitHub release check failed: HTTP ${response.code}")
+                      }
+                      val body = response.body?.string().orEmpty()
+                      if (body.isBlank()) return@withContext null
+                      val json = JSONObject(body)
+                      val rawTag = json.optString("tag_name").trim()
+                      val remoteVersion = rawTag.removePrefix("v").removePrefix("V")
+                      if (remoteVersion.isBlank()) return@withContext null
+                      if (compareVersions(remoteVersion, currentVersion) <= 0) {
+                          PLog.i(TAG, "Up to date: current=$currentVersion remote=$remoteVersion")
+                          return@withContext null
+                      }
+                      val assets = json.optJSONArray("assets") ?: return@withContext null
+                      for (i in 0 until assets.length()) {
+                          val asset = assets.optJSONObject(i) ?: continue
+                          val name = asset.optString("name")
+                          val url = asset.optString("browser_download_url")
+                          if (name.endsWith(".apk", ignoreCase = true) && url.isNotBlank()) {
+                              PLog.i(TAG, "Found Find N6 OTA update: $currentVersion -> $remoteVersion ($name)")
+                              return@withContext AppUpdateRelease(
+                                  version = remoteVersion,
+                                  downloadUrl = url,
+                                  fileName = name,
+                              )
+                          }
+                      }
+                      null
+                  }
+              }
+
+              suspend fun downloadApk(
+                  context: Context,
+                  release: AppUpdateRelease,
+              ): File = withContext(Dispatchers.IO) {
+                  val updateDir = File(context.cacheDir, "shared").apply { mkdirs() }
+                  updateDir.listFiles()?.forEach { old ->
+                      if (old.isFile && old.name.startsWith("findn6_ota_") && old.name.endsWith(".apk")) {
+                          old.delete()
+                      }
+                  }
+                  val safeVersion = release.version.replace(Regex("[^0-9A-Za-z._-]"), "_")
+                  val targetFile = File(updateDir, "findn6_ota_${safeVersion}.apk")
+                  val tempFile = File(updateDir, "findn6_ota_${safeVersion}.tmp")
+                  val request = Request.Builder()
+                      .url(release.downloadUrl)
+                      .header("User-Agent", "PhotonCamera-FindN6")
+                      .get()
+                      .build()
+                  client.newCall(request).execute().use { response ->
+                      if (!response.isSuccessful) {
+                          throw IOException("APK download failed: HTTP ${response.code}")
+                      }
+                      val input = response.body?.byteStream() ?: throw IOException("Empty APK response body")
+                      input.use { stream ->
+                          FileOutputStream(tempFile).use { out ->
+                              stream.copyTo(out)
+                          }
+                      }
+                  }
+                  if (!tempFile.exists() || tempFile.length() <= 0L) {
+                      tempFile.delete()
+                      throw IOException("Downloaded APK is empty")
+                  }
+                  if (targetFile.exists()) targetFile.delete()
+                  if (!tempFile.renameTo(targetFile)) {
+                      tempFile.copyTo(targetFile, overwrite = true)
+                      tempFile.delete()
+                  }
+                  targetFile
+              }
+
+              fun startInstall(context: Context, apkFile: File): Boolean {
+                  if (!apkFile.exists() || apkFile.length() <= 0L) return false
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+                      runCatching {
+                          val settingsIntent = Intent(
+                              Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                              Uri.parse("package:${context.packageName}"),
+                          ).apply {
+                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          }
+                          context.startActivity(settingsIntent)
+                      }
+                      return false
+                  }
+                  return runCatching {
+                      val apkUri = FileProvider.getUriForFile(
+                          context,
+                          "${context.packageName}.fileprovider",
+                          apkFile,
+                      )
+                      val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                          setDataAndType(apkUri, "application/vnd.android.package-archive")
+                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      }
+                      context.startActivity(installIntent)
+                      true
+                  }.onFailure { error ->
+                      PLog.e(TAG, "Failed to launch APK installer", error)
+                  }.getOrDefault(false)
+              }
+
+              private fun compareVersions(remote: String, current: String): Int {
+                  val rParts = remote.split(".").map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+                  val cParts = current.split(".").map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+                  val maxLen = maxOf(rParts.size, cParts.size)
+                  for (i in 0 until maxLen) {
+                      val r = rParts.getOrElse(i) { 0 }
+                      val c = cParts.getOrElse(i) { 0 }
+                      if (r != c) return r.compareTo(c)
+                  }
+                  return 0
+              }
+          }
+          '''.replace("__REPO_SLUG__", repo)
+
+          open(ota_path, "w", encoding="utf-8").write(ota_code)
+          print(f"Configured GitHub Releases OTA updater in {ota_path} -> {repo}")
 
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
               env_file.write(f"VER_NAME={ver_name}\n")
